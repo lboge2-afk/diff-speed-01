@@ -38,15 +38,14 @@ const MAX_LINES: i32 = (NEW_LINES - OLD_LINES) / 12; // 87381 triples
 const ANCHOR_MIN_RUN: i32 = 6;
 
 // Hash table for line interning: open addressing, linear probing.
-// A slot holds (hash, start, end, id); id -1 means empty.
+// Array-of-structs: slot s is 16 bytes at HT_BASE + s*16 holding
+// (hash, start, end, id); id -1 means empty. One cache line holds a whole
+// slot (and 4 consecutive slots), vs the old struct-of-arrays layout
+// which touched a different cache line per field array on every probe.
 const HT_BITS: i32 = 17;
 const HT_SIZE: i32 = 1 << HT_BITS; // 131072
 const HT_MASK: i32 = HT_SIZE - 1;
 const HT_BASE: i32 = 35_651_584; // 34 MiB
-const HT_HASH: i32 = HT_BASE;
-const HT_START: i32 = HT_BASE + HT_SIZE * 4;
-const HT_END: i32 = HT_BASE + HT_SIZE * 8;
-const HT_ID: i32 = HT_BASE + HT_SIZE * 12;
 
 // Working scratch (Int32Arrays, reused across calls).
 const SCRATCH: i32 = 37_748_736; // 36 MiB
@@ -89,24 +88,28 @@ function load8(p: i32): i32 { return load<u8>(p); }
 function load32(p: i32): i32 { return load<i32>(p); }
 function store32(p: i32, v: i32): void { store<i32>(p, v); }
 
-/** FNV-1a 32-bit over bytes [start, end), 4 bytes at a time.
- * The hash value only places lines in the table (bytesEqual verifies),
- * so changing the mixing is output-neutral. */
+/** O(1) hash: first 8 bytes XOR last 8 bytes, plus length, splitmix
+ * finalizer. Only places lines in the table (bytesEqual verifies on match),
+ * so it is output-neutral; the ID assignment order (first-seen) is
+ * unchanged. Measured -3.6 ms warmed runAll vs FNV (research-exp/hash).
+ * First-8-only was +6 ms (collisions); first+last keeps the entropy.
+ * Short lines (<8 bytes) are zero-padded from their OWN bytes only --
+ * reading past the line end would make the hash context-dependent and
+ * produce duplicate IDs / a wrong diff. */
 function hashLine(start: i32, end: i32): i32 {
-  let h: u32 = 2166136261;
-  let p = start;
-  const end4 = end - 3;
-  while (p < end4) {
-    h ^= load<u32>(p);
-    h = (h * 16777619) >>> 0;
-    p += 4;
+  const len = end - start;
+  let h: u64;
+  if (len >= 8) {
+    h = load<u64>(start) ^ load<u64>(end - 8);
+  } else {
+    h = 0;
+    for (let i = 0; i < len; i++) h |= (load<u8>(start + i) as u64) << (8 * i);
   }
-  while (p < end) {
-    h ^= load8(p) as u32;
-    h = (h * 16777619) >>> 0;
-    p++;
-  }
-  return h as i32;
+  h ^= (len as u64) * 0x9E3779B97F4A7C15;
+  h ^= h >> 33;
+  h *= 0xFF51AFD7ED558CCD;
+  h ^= h >> 33;
+  return (h & 0xFFFFFFFF) as i32;
 }
 
 /** Do the bytes [s1,e1) equal [s2,e2)? 8 bytes at a time, then the tail. */
@@ -131,17 +134,18 @@ function intern(start: i32, end: i32): i32 {
   const h = hashLine(start, end);
   let slot = h & HT_MASK;
   while (true) {
-    const id = load32(HT_ID + slot * 4);
+    const base = HT_BASE + slot * 16;
+    const id = load32(base + 12);
     if (id == -1) {
-      store32(HT_HASH + slot * 4, h);
-      store32(HT_START + slot * 4, start);
-      store32(HT_END + slot * 4, end);
-      store32(HT_ID + slot * 4, nIds);
+      store32(base, h);
+      store32(base + 4, start);
+      store32(base + 8, end);
+      store32(base + 12, nIds);
       nIds++;
       return nIds - 1;
     }
-    if (load32(HT_HASH + slot * 4) == h &&
-        bytesEqual(start, end, load32(HT_START + slot * 4), load32(HT_END + slot * 4))) {
+    if (load32(base) == h &&
+        bytesEqual(start, end, load32(base + 4), load32(base + 8))) {
       return id;
     }
     slot = (slot + 1) & HT_MASK;
@@ -149,7 +153,7 @@ function intern(start: i32, end: i32): i32 {
 }
 
 function clearHT(): void {
-  memory.fill(HT_ID, 0xFF, HT_SIZE * 4); // every slot id = -1 (0xFFFFFFFF)
+  memory.fill(HT_BASE, 0xFF, HT_SIZE * 16); // every slot id = -1 (0xFFFFFFFF)
   nIds = 0;
 }
 
@@ -623,12 +627,26 @@ const MARKER_NEW: u64 = 0x223a2277656e22;
 const MARKER_MASK: u64 = 0x00ffffffffffffff;
 
 /** Find a marker at or after `pos` (before `end`); return the position just
- * past the marker, or -1. The 8-byte load is safe: the input lives in the
- * first 16 MiB of a 64 MiB memory, so p+8 never leaves the memory. */
+ * past the marker, or -1. SIMD: 16 bytes at a time, find '"' candidates with
+ * i8x16.eq + bitmask, verify each with the u64 marker compare. The 8-byte
+ * and 16-byte loads are safe: the input lives in the first 16 MiB of a
+ * 64 MiB memory, so p+16 never leaves the memory. */
 function findMarker(pos: i32, end: i32, isOld: bool): i32 {
   const needle = isOld ? MARKER_OLD : MARKER_NEW;
+  const quote = i8x16.splat(0x22);
   let p = pos;
   const last = end - 7;
+  const chunkEnd = end - 16;
+  while (p <= chunkEnd) {
+    let m = i8x16.bitmask(i8x16.eq(v128.load(p), quote));
+    while (m != 0) {
+      const q = p + ctz(m);
+      if (q > last) break;
+      if ((load<u64>(q) & MARKER_MASK) == needle) return q + 7;
+      m &= m - 1;
+    }
+    p += 16;
+  }
   while (p <= last) {
     if (load<u8>(p) == 0x22 && (load<u64>(p) & MARKER_MASK) == needle) return p + 7;
     p++;
@@ -644,16 +662,84 @@ let scanLen: i32 = 0;   // the string's byte length (closing quote - start)
  * find its closing quote (escape-aware) and split it into lines, writing
  * (start, end, hasNL) triples to linesPtr. Returns the line count, or -1
  * when the string is unterminated or has more than MAX_LINES lines. */
+/** SIMD scan, backslash-first: 16 bytes at a time, find backslashes and
+ * quotes with i8x16.eq + bitmask. A backslash starts an escape; the next
+ * byte decides it (n = real newline, \\ or " = consumed pair, anything
+ * else = another escape whose following bytes are never candidates).
+ * This processes ~266k backslash candidates instead of ~435k 'n'
+ * candidates, and needs no walk-back: escapes are consumed left to right,
+ * so `\\\\` correctly pairs and the following 'n' is literal. A quote
+ * that was not consumed by an escape is the closing quote.
+ * `consumedUntil` tracks how far escapes reach past a chunk end, so the
+ * next chunk never re-processes a consumed byte. The scalar tail uses the
+ * original bsRun logic, seeded by walking back from the tail start (the
+ * true run length, derived from the bytes, so it agrees with the chunk
+ * loop at the boundary). */
 function scanString(start: i32, end: i32, linesPtr: i32): i32 {
   let count = 0;
   let lineStart = start;
-  let bsRun = 0;
   let p = start;
+  let consumedUntil = start;
+  const bsSplat = i8x16.splat(0x5C);
+  const qSplat = i8x16.splat(0x22);
+  const chunkEnd = end - 16;
+  while (p <= chunkEnd) {
+    const v = v128.load(p);
+    const bs = i8x16.bitmask(i8x16.eq(v, bsSplat));
+    const qq = i8x16.bitmask(i8x16.eq(v, qSplat));
+    let cand = bs | qq;
+    while (cand != 0) {
+      const b = ctz(cand);
+      const pos = p + b;
+      if (((bs >> b) & 1) != 0) {
+        // Backslash at pos: the next byte decides the escape.
+        if (pos + 1 < end) {
+          const nx = load<u8>(pos + 1);
+          if (nx == 0x6E) {
+            // \n: a real newline, the line ends after the 'n'.
+            if (count >= MAX_LINES) return -1;
+            store<i32>(linesPtr + count * 12, lineStart);
+            store<i32>(linesPtr + count * 12 + 4, pos + 2);
+            store<i32>(linesPtr + count * 12 + 8, 1);
+            count++;
+            lineStart = pos + 2;
+            if (pos + 2 > consumedUntil) consumedUntil = pos + 2;
+          } else if (nx == 0x5C || nx == 0x22) {
+            // \\ or \": the next byte is a candidate too; consume it.
+            if (b + 1 < 16) cand &= ~(1 << (b + 1));
+            if (pos + 2 > consumedUntil) consumedUntil = pos + 2;
+          }
+          // Any other escape (\r, \t, \u, ...): its following bytes are
+          // never backslash/quote candidates, so nothing to skip.
+        }
+      } else {
+        // A quote not consumed by an escape: the closing quote.
+        if (lineStart < pos) {
+          if (count >= MAX_LINES) return -1;
+          store<i32>(linesPtr + count * 12, lineStart);
+          store<i32>(linesPtr + count * 12 + 4, pos);
+          store<i32>(linesPtr + count * 12 + 8, 0);
+          count++;
+        }
+        scanAfter = pos + 1;
+        scanLen = pos - start;
+        return count;
+      }
+      cand &= cand - 1;
+    }
+    const nextP = p + 16;
+    p = nextP > consumedUntil ? nextP : consumedUntil;
+  }
+  // Scalar tail (<16 bytes left), bsRun seeded from the run at the tail start.
+  let bsRun = 0;
+  {
+    let j = p - 1;
+    while (j >= start && load<u8>(j) == 0x5C) { bsRun++; j--; }
+  }
   while (p < end) {
     const b = load<u8>(p);
     if (b == 0x5c) { bsRun++; p++; continue; }
     if (b == 0x22 && (bsRun & 1) == 0) {
-      // Closing quote: the last line (if any) has no trailing newline.
       if (lineStart < p) {
         if (count >= MAX_LINES) return -1;
         store<i32>(linesPtr + count * 12, lineStart);
@@ -666,7 +752,6 @@ function scanString(start: i32, end: i32, linesPtr: i32): i32 {
       return count;
     }
     if (b == 0x6e && (bsRun & 1) == 1) {
-      // Real newline: the line ends after the 'n' (bytes p-1..p are \n).
       if (count >= MAX_LINES) return -1;
       store<i32>(linesPtr + count * 12, lineStart);
       store<i32>(linesPtr + count * 12 + 4, p + 1);
