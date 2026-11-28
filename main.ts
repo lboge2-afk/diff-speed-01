@@ -45,9 +45,12 @@ function findString(b: Buffer, marker: string, from: number): [number, number, n
   }
 }
 
-/** Split an escaped string [s, e) into [start, end, hasNL] line ranges. */
-function splitLines(b: Buffer, s: number, e: number): Array<[number, number, number]> {
-  const lines: Array<[number, number, number]> = [];
+const MAX_LINES = (NEW_LINES - OLD_LINES) / 12; // 87381 triples fit between the two tables
+/** Split an escaped string [s, e) into (start, end, hasNL) triples written
+ * straight into a preallocated Int32Array view of wasm memory (no tuple
+ * arrays, no DataView calls). Returns the line count, or -1 on overflow. */
+function splitLinesInto(b: Buffer, s: number, e: number, view: Int32Array): number {
+  let count = 0;
   let lineStart = s;
   let prev = -2;
   let runLen = 0;
@@ -58,22 +61,21 @@ function splitLines(b: Buffer, s: number, e: number): Array<[number, number, num
     if (p === prev + 1) runLen++; else runLen = 1;
     prev = p;
     if (p + 1 < e && b[p + 1] === 0x6e && (runLen % 2 === 1)) {
-      lines.push([lineStart, p + 2, 1]);
+      if (count >= MAX_LINES) return -1;
+      const o = count * 3;
+      view[o] = lineStart; view[o + 1] = p + 2; view[o + 2] = 1;
+      count++;
       lineStart = p + 2;
     }
     pos = p + 1;
   }
-  if (lineStart < e) lines.push([lineStart, e, 0]);
-  return lines;
-}
-
-function writeLines(view: DataView, base: number, lines: Array<[number, number, number]>): number {
-  for (let i = 0; i < lines.length; i++) {
-    view.setInt32(base + i * 12, lines[i][0], true);
-    view.setInt32(base + i * 12 + 4, lines[i][1], true);
-    view.setInt32(base + i * 12 + 8, lines[i][2], true);
+  if (lineStart < e) {
+    if (count >= MAX_LINES) return -1;
+    const o = count * 3;
+    view[o] = lineStart; view[o + 1] = e; view[o + 2] = 0;
+    count++;
   }
-  return lines.length;
+  return count;
 }
 
 /** The plain JS driver (used when the WASM module cannot load at all). */
@@ -99,6 +101,8 @@ async function main(): Promise<void> {
   const memory = instance.exports.memory as WebAssembly.Memory;
   const diffCase = instance.exports.diffCase as (oldPtr: number, oldCount: number, newPtr: number, newCount: number) => number;
   const memView = new DataView(memory.buffer);
+  const oldView = new Int32Array(memory.buffer, OLD_LINES, MAX_LINES * 3);
+  const newView = new Int32Array(memory.buffer, NEW_LINES, MAX_LINES * 3);
 
   // Read cases.json straight into wasm memory (zero copy).
   const inputPath = join(INPUT_DIR, 'cases.json');
@@ -143,14 +147,16 @@ async function main(): Promise<void> {
     from = newRange[2];
     const [os, oe] = oldRange;
     const [ns, ne] = newRange;
-    const oc = writeLines(memView, OLD_LINES, splitLines(b, os, oe));
-    const nc = writeLines(memView, NEW_LINES, splitLines(b, ns, ne));
+    const oc = splitLinesInto(b, os, oe, oldView);
+    const nc = splitLinesInto(b, ns, ne, newView);
     let patch: Buffer | null = null;
-    try {
-      const outLen = diffCase(OLD_LINES, oc, NEW_LINES, nc);
-      if (outLen >= 0) patch = Buffer.from(new Uint8Array(memory.buffer, OUT_BASE, outLen));
-    } catch {
-      patch = null;
+    if (oc >= 0 && nc >= 0) {
+      try {
+        const outLen = diffCase(OLD_LINES, oc, NEW_LINES, nc);
+        if (outLen >= 0) patch = Buffer.from(new Uint8Array(memory.buffer, OUT_BASE, outLen));
+      } catch {
+        patch = null;
+      }
     }
     if (patch === null) patch = await jsPatch(os, oe, ns, ne);
     patches.push(patch);
