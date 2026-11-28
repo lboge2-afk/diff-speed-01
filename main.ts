@@ -13,7 +13,6 @@
 // the plain JS driver (JSON.parse + solve.js per case).
 
 import { readFileSync, writeFileSync, openSync, readSync, fstatSync, closeSync } from 'node:fs';
-import { join } from 'node:path';
 import { setFlagsFromString } from 'node:v8';
 
 // V8's incremental marking off, set before solve.js is imported so all of its work runs under it.
@@ -81,10 +80,10 @@ function splitLinesInto(b: Buffer, s: number, e: number, view: Int32Array): numb
 /** The plain JS driver (used when the WASM module cannot load at all). */
 async function jsDriver(): Promise<void> {
   const { run } = (await import(new URL('./solve.js', import.meta.url).href)) as { run: (input: unknown) => unknown };
-  const cases = JSON.parse(readFileSync(join(INPUT_DIR, 'cases.json'), 'utf8')) as { id: string; input: unknown }[];
+  const cases = JSON.parse(readFileSync(INPUT_DIR + '/cases.json', 'utf8')) as { id: string; input: unknown }[];
   const answers: unknown[] = [];
   for (const c of cases) answers.push(run(c.input));
-  writeFileSync(join(OUTPUT_DIR, 'answers.json'), JSON.stringify(answers));
+  writeFileSync(OUTPUT_DIR + '/answers.json', JSON.stringify(answers));
 }
 
 async function main(): Promise<void> {
@@ -105,7 +104,7 @@ async function main(): Promise<void> {
   const newView = new Int32Array(memory.buffer, NEW_LINES, MAX_LINES * 3);
 
   // Read cases.json straight into wasm memory (zero copy).
-  const inputPath = join(INPUT_DIR, 'cases.json');
+  const inputPath = INPUT_DIR + '/cases.json';
   const fd = openSync(inputPath, 'r');
   const size = fstatSync(fd).size;
   if (size > INPUT_MAX) throw new Error('diff-speed: input too large for the wasm buffer');
@@ -174,7 +173,7 @@ async function main(): Promise<void> {
     parts.push(Buffer.from('"', 'latin1'));
   }
   parts.push(Buffer.from(']', 'latin1'));
-  writeFileSync(join(OUTPUT_DIR, 'answers.json'), Buffer.concat(parts));
+  writeFileSync(OUTPUT_DIR + '/answers.json', Buffer.concat(parts));
 }
 
 await main();
