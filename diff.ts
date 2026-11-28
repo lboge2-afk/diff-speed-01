@@ -78,21 +78,39 @@ function load8(p: i32): i32 { return load<u8>(p); }
 function load32(p: i32): i32 { return load<i32>(p); }
 function store32(p: i32, v: i32): void { store<i32>(p, v); }
 
-/** FNV-1a 32-bit over bytes [start, end). */
+/** FNV-1a 32-bit over bytes [start, end), 4 bytes at a time.
+ * The hash value only places lines in the table (bytesEqual verifies),
+ * so changing the mixing is output-neutral. */
 function hashLine(start: i32, end: i32): i32 {
   let h: u32 = 2166136261;
-  for (let p = start; p < end; p++) {
+  let p = start;
+  const end4 = end - 3;
+  while (p < end4) {
+    h ^= load<u32>(p);
+    h = (h * 16777619) >>> 0;
+    p += 4;
+  }
+  while (p < end) {
     h ^= load8(p) as u32;
     h = (h * 16777619) >>> 0;
+    p++;
   }
   return h as i32;
 }
 
-/** Do the bytes [s1,e1) equal [s2,e2)? */
+/** Do the bytes [s1,e1) equal [s2,e2)? 8 bytes at a time, then the tail. */
 function bytesEqual(s1: i32, e1: i32, s2: i32, e2: i32): bool {
   if (e1 - s1 != e2 - s2) return false;
-  for (let p = s1, q = s2; p < e1; p++, q++) {
-    if (load8(p) != load8(q)) return false;
+  const len = e1 - s1;
+  let p1 = s1, p2 = s2;
+  const end8 = s1 + (len & ~7);
+  while (p1 < end8) {
+    if (load<u64>(p1) != load<u64>(p2)) return false;
+    p1 += 8; p2 += 8;
+  }
+  while (p1 < e1) {
+    if (load8(p1) != load8(p2)) return false;
+    p1++; p2++;
   }
   return true;
 }
@@ -120,7 +138,7 @@ function intern(start: i32, end: i32): i32 {
 }
 
 function clearHT(): void {
-  for (let i = 0; i < HT_SIZE; i++) store32(HT_ID + i * 4, -1);
+  memory.fill(HT_ID, 0xFF, HT_SIZE * 4); // every slot id = -1 (0xFFFFFFFF)
   nIds = 0;
 }
 
@@ -243,9 +261,9 @@ function editRuns(a0: i32, a1: i32, b0: i32, b1: i32, runAt: i32): i32 {
   return out;
 }
 
-/** Write `len` bytes from `src` to `dst`, return dst+len. */
+/** Write `len` bytes from `src` to `dst`, return dst+len (bulk copy). */
 function copyBytes(dst: i32, src: i32, len: i32): i32 {
-  for (let i = 0; i < len; i++) store<u8>(dst + i, load8(src + i));
+  memory.copy(dst, src, len);
   return dst + len;
 }
 
