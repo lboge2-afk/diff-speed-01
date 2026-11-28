@@ -23,6 +23,17 @@
 
 export const INPUT_BASE: i32 = 0;
 export const OUT_BASE: i32 = 33_554_432; // 32 MiB
+// Answers buffer for runAll: patches are written straight into the
+// answers.json stream here (no per-patch copy, no Buffer.concat).
+// V ends at 44,040,192 + 2,097,152*4 = 52,428,800; the answers region
+// runs 8 MiB from there, leaving ~6 MiB of free tail to the 64 MiB end.
+export const ANSWERS_BASE: i32 = 52_428_800;
+export const ANSWERS_END: i32 = ANSWERS_BASE + 8_388_608;
+
+// Line-triple tables (same as the JS driver used): (start, end, hasNL).
+export const OLD_LINES: i32 = 16_777_216;
+export const NEW_LINES: i32 = 17_825_792;
+const MAX_LINES: i32 = (NEW_LINES - OLD_LINES) / 12; // 87381 triples
 
 const ANCHOR_MIN_RUN: i32 = 6;
 
@@ -306,11 +317,11 @@ function writeLine(out: i32, op: i32, linesPtr: i32, idx: i32): i32 {
 }
 
 /**
- * The patch for one case, as JSON-escaped bytes, written to OUT_BASE.
+ * The patch for one case, as JSON-escaped bytes, written to outPtr.
  * oldPtr/newPtr: (start, end, hasNL) int32 triples, oldCount/newCount lines.
  * Returns the byte length, or -1 when a gap is too big (JS fallback).
  */
-export function diffCase(oldPtr: i32, oldCount: i32, newPtr: i32, newCount: i32): i32 {
+export function diffCaseInto(oldPtr: i32, oldCount: i32, newPtr: i32, newCount: i32, outPtr: i32): i32 {
   clearHT();
   const n = oldCount;
   const m = newCount;
@@ -517,8 +528,8 @@ export function diffCase(oldPtr: i32, oldCount: i32, newPtr: i32, newCount: i32)
     store32(H_LAST + nH * 4, ci);
     nH++;
   }
-  // Write the patch (JSON-escaped) to OUT_BASE.
-  let out = OUT_BASE;
+  // Write the patch (JSON-escaped) to outPtr.
+  let out = outPtr;
   // Header: makefun-diff/1 old=N new=M hunks=H deleted=D inserted=I\n
   // "makefun-diff/1 old="
   out = w8(out, 109); out = w8(out, 97); out = w8(out, 107); out = w8(out, 101);
@@ -590,5 +601,129 @@ export function diffCase(oldPtr: i32, oldCount: i32, newPtr: i32, newCount: i32)
     }
     while (at < oldEnd) { out = writeLine(out, 61, oldPtr, at); at++; }
   }
-  return out - OUT_BASE;
+  return out - outPtr;
+}
+
+/** Back-compat wrapper: the patch for one case, written to OUT_BASE. */
+export function diffCase(oldPtr: i32, oldCount: i32, newPtr: i32, newCount: i32): i32 {
+  return diffCaseInto(oldPtr, oldCount, newPtr, newCount, OUT_BASE);
+}
+
+// ---------------------------------------------------------------------------
+// All-in-WASM scan: find the old/new markers, split the strings into lines,
+// diff every case, and assemble answers.json in the ANSWERS region.
+// The scan works on the JSON-escaped bytes exactly as the JS driver did:
+// a line ends at a real newline (the 2-byte escape \n whose backslash run
+// is odd); a closing quote is one whose backslash run is even.
+// ---------------------------------------------------------------------------
+
+// Markers '"old":"' and '"new":"' (7 bytes each), as u64 little-endian.
+const MARKER_OLD: u64 = 0x223a22646c6f22;
+const MARKER_NEW: u64 = 0x223a2277656e22;
+const MARKER_MASK: u64 = 0x00ffffffffffffff;
+
+/** Find a marker at or after `pos` (before `end`); return the position just
+ * past the marker, or -1. The 8-byte load is safe: the input lives in the
+ * first 16 MiB of a 64 MiB memory, so p+8 never leaves the memory. */
+function findMarker(pos: i32, end: i32, isOld: bool): i32 {
+  const needle = isOld ? MARKER_OLD : MARKER_NEW;
+  let p = pos;
+  const last = end - 7;
+  while (p <= last) {
+    if (load<u8>(p) == 0x22 && (load<u64>(p) & MARKER_MASK) == needle) return p + 7;
+    p++;
+  }
+  return -1;
+}
+
+// Results of the last scanString call.
+let scanAfter: i32 = 0; // position just past the closing quote
+let scanLen: i32 = 0;   // the string's byte length (closing quote - start)
+
+/** Scan one JSON string starting at `start` (just past its opening quote):
+ * find its closing quote (escape-aware) and split it into lines, writing
+ * (start, end, hasNL) triples to linesPtr. Returns the line count, or -1
+ * when the string is unterminated or has more than MAX_LINES lines. */
+function scanString(start: i32, end: i32, linesPtr: i32): i32 {
+  let count = 0;
+  let lineStart = start;
+  let bsRun = 0;
+  let p = start;
+  while (p < end) {
+    const b = load<u8>(p);
+    if (b == 0x5c) { bsRun++; p++; continue; }
+    if (b == 0x22 && (bsRun & 1) == 0) {
+      // Closing quote: the last line (if any) has no trailing newline.
+      if (lineStart < p) {
+        if (count >= MAX_LINES) return -1;
+        store<i32>(linesPtr + count * 12, lineStart);
+        store<i32>(linesPtr + count * 12 + 4, p);
+        store<i32>(linesPtr + count * 12 + 8, 0);
+        count++;
+      }
+      scanAfter = p + 1;
+      scanLen = p - start;
+      return count;
+    }
+    if (b == 0x6e && (bsRun & 1) == 1) {
+      // Real newline: the line ends after the 'n' (bytes p-1..p are \n).
+      if (count >= MAX_LINES) return -1;
+      store<i32>(linesPtr + count * 12, lineStart);
+      store<i32>(linesPtr + count * 12 + 4, p + 1);
+      store<i32>(linesPtr + count * 12 + 8, 1);
+      count++;
+      lineStart = p + 1;
+    }
+    bsRun = 0;
+    p++;
+  }
+  return -1;
+}
+
+/**
+ * Run the whole set: scan cases.json at [inputPtr, inputPtr+inputLen),
+ * diff every case, and assemble answers.json at ANSWERS_BASE.
+ * Returns the answers.json byte length, or -1 when the set needs the JS
+ * fallback (a case too big for the V buffer, too many lines, a patch bound
+ * over the answers region, or a malformed string). Deterministic: fixed
+ * counts, no clock, no randomness.
+ */
+export function runAll(inputPtr: i32, inputLen: i32): i32 {
+  const end = inputPtr + inputLen;
+  let pos = inputPtr;
+  let out = ANSWERS_BASE;
+  out = w8(out, 91); // '['
+  let first = true;
+  let nCases = 0;
+  while (true) {
+    const mOld = findMarker(pos, end, true);
+    if (mOld < 0) break;
+    const oc = scanString(mOld, end, OLD_LINES);
+    if (oc < 0) return -1;
+    const oldLen = scanLen;
+    const mNew = findMarker(scanAfter, end, false);
+    if (mNew < 0) return -1;
+    const nc = scanString(mNew, end, NEW_LINES);
+    if (nc < 0) return -1;
+    const newLen = scanLen;
+    // Patch bound: every old/new line's bytes appear at most once in the
+    // patch, plus one op char and up to 5 no-newline bytes per line, plus
+    // hunk headers (<= 27 bytes each, at most oc+nc+1 hunks) and the header
+    // line. Checked BEFORE writing, so the answers region can never
+    // overflow; a bound failure falls back to the JS driver instead.
+    const bound = oldLen + newLen + 40 * (oc + nc) + 128;
+    if (out + bound + 3 > ANSWERS_END) return -1;
+    if (!first) out = w8(out, 44); // ','
+    first = false;
+    out = w8(out, 34); // '"'
+    const plen = diffCaseInto(OLD_LINES, oc, NEW_LINES, nc, out);
+    if (plen < 0) return -1;
+    out += plen;
+    out = w8(out, 34); // '"'
+    nCases++;
+    pos = scanAfter;
+  }
+  if (nCases == 0) return -1;
+  out = w8(out, 93); // ']'
+  return out - ANSWERS_BASE;
 }
