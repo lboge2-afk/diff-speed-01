@@ -157,7 +157,7 @@ function written(op, line) {
 }
 
 /** Minimum length of a unique-line run to trust as an anchor (tuned by validation). */
-const ANCHOR_MIN_RUN = 4;
+const ANCHOR_MIN_RUN = 6;
 
 /**
  * Edit runs via unique-line anchors: find lines appearing exactly once in
