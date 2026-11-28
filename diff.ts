@@ -1,0 +1,575 @@
+// diff-speed WASM core (AssemblyScript, --runtime stub).
+//
+// Input: the raw cases.json bytes live in linear memory at INPUT_BASE (JS
+// writes them there with fs.readSync into a Buffer view — zero copy).
+// JS scans the bytes for each case's old/new string ranges and splits them
+// into lines (escaped form), then writes each case's line ranges as
+// (start, end, hasNL) int32 triples into memory and calls diffCase.
+// diffCase returns the patch, as the JSON-escaped bytes of the patch string,
+// written to OUT_BASE; the return value is its byte length, or -1 when the
+// case needs the JS fallback (a gap too big for the fixed V buffer).
+//
+// Lines are compared and hashed in ESCAPED form: JSON escaping is canonical
+// (one string -> one byte sequence), so equal strings have equal escaped
+// bytes. A line's trailing newline is the 2-byte escape \n; hasNL (from the
+// JS scan) says whether the line ends with one, so a literal trailing \n
+// (backslash + n) is never confused with a real newline.
+//
+// The algorithm mirrors solve.js exactly: common prefix, then common
+// suffix, unique-line anchors (runs >= ANCHOR_MIN_RUN) with an LIS, exact
+// greedy Myers (deletion preferred on ties) on the gaps, then the same
+// patch builder (changes, hunks, written). Deterministic: fixed counts,
+// no clock, no randomness.
+
+export const INPUT_BASE: i32 = 0;
+export const OUT_BASE: i32 = 33_554_432; // 32 MiB
+
+const ANCHOR_MIN_RUN: i32 = 4;
+
+// Hash table for line interning: open addressing, linear probing.
+// A slot holds (hash, start, end, id); id -1 means empty.
+const HT_BITS: i32 = 17;
+const HT_SIZE: i32 = 1 << HT_BITS; // 131072
+const HT_MASK: i32 = HT_SIZE - 1;
+const HT_BASE: i32 = 35_651_584; // 34 MiB
+const HT_HASH: i32 = HT_BASE;
+const HT_START: i32 = HT_BASE + HT_SIZE * 4;
+const HT_END: i32 = HT_BASE + HT_SIZE * 8;
+const HT_ID: i32 = HT_BASE + HT_SIZE * 12;
+
+// Working scratch (Int32Arrays, reused across calls).
+const SCRATCH: i32 = 37_748_736; // 36 MiB
+const COUNT_A: i32 = SCRATCH;
+const COUNT_B: i32 = SCRATCH + 262_144;
+const POS_B: i32 = SCRATCH + 524_288;
+const LIS_PI: i32 = SCRATCH + 786_432;
+const LIS_PJ: i32 = SCRATCH + 1_048_576;
+const LIS_TAILS: i32 = SCRATCH + 1_310_720;
+const LIS_TAILIDX: i32 = SCRATCH + 1_572_864;
+const LIS_PREV: i32 = SCRATCH + 1_835_008;
+const ANCH_I: i32 = SCRATCH + 2_097_152;
+const ANCH_J: i32 = SCRATCH + 2_359_296;
+const ANCH_LEN: i32 = SCRATCH + 2_621_440;
+const A_IDS: i32 = SCRATCH + 2_883_584;
+const B_IDS: i32 = SCRATCH + 3_145_728;
+const RUN_KIND: i32 = SCRATCH + 3_407_872;
+const RUN_COUNT: i32 = SCRATCH + 3_670_016;
+const REV_KIND: i32 = SCRATCH + 3_932_160;
+const REV_COUNT: i32 = SCRATCH + 4_194_304;
+const CH_O: i32 = SCRATCH + 4_456_448;
+const CH_P: i32 = SCRATCH + 4_718_592;
+const CH_D: i32 = SCRATCH + 4_980_736;
+const CH_I: i32 = SCRATCH + 5_242_880;
+const SCRATCH_END: i32 = SCRATCH + 5_505_024;
+
+// V buffer for the Myers gaps: one flat Int32Array; Vs[d] lives at
+// offset d*d + 4*d and has length 2*d + 5.
+const V_BASE: i32 = 44_040_192; // 42 MiB
+const V_CELLS: i32 = 2_097_152; // 8 MiB -> D up to ~1440
+
+const KEEP: i32 = 0;
+const DELETE: i32 = 1;
+const INSERT: i32 = 2;
+const CONTEXT: i32 = 3;
+
+let nIds: i32 = 0;
+
+function load8(p: i32): i32 { return load<u8>(p); }
+function load32(p: i32): i32 { return load<i32>(p); }
+function store32(p: i32, v: i32): void { store<i32>(p, v); }
+
+/** FNV-1a 32-bit over bytes [start, end). */
+function hashLine(start: i32, end: i32): i32 {
+  let h: u32 = 2166136261;
+  for (let p = start; p < end; p++) {
+    h ^= load8(p) as u32;
+    h = (h * 16777619) >>> 0;
+  }
+  return h as i32;
+}
+
+/** Do the bytes [s1,e1) equal [s2,e2)? */
+function bytesEqual(s1: i32, e1: i32, s2: i32, e2: i32): bool {
+  if (e1 - s1 != e2 - s2) return false;
+  for (let p = s1, q = s2; p < e1; p++, q++) {
+    if (load8(p) != load8(q)) return false;
+  }
+  return true;
+}
+
+/** Intern the line [start,end): return its ID, creating it when new. */
+function intern(start: i32, end: i32): i32 {
+  const h = hashLine(start, end);
+  let slot = h & HT_MASK;
+  while (true) {
+    const id = load32(HT_ID + slot * 4);
+    if (id == -1) {
+      store32(HT_HASH + slot * 4, h);
+      store32(HT_START + slot * 4, start);
+      store32(HT_END + slot * 4, end);
+      store32(HT_ID + slot * 4, nIds);
+      nIds++;
+      return nIds - 1;
+    }
+    if (load32(HT_HASH + slot * 4) == h &&
+        bytesEqual(start, end, load32(HT_START + slot * 4), load32(HT_END + slot * 4))) {
+      return id;
+    }
+    slot = (slot + 1) & HT_MASK;
+  }
+}
+
+function clearHT(): void {
+  for (let i = 0; i < HT_SIZE; i++) store32(HT_ID + i * 4, -1);
+  nIds = 0;
+}
+
+/** V offset for step d: Vs[d] starts at d*d + 4*d. */
+function vOff(d: i32): i32 { return d * d + 4 * d; }
+
+/** Read V_{d}[k] (the furthest x on diagonal k after d edits). */
+function vAt(d: i32, k: i32): i32 {
+  return load32(V_BASE + (vOff(d) + k + d + 2) * 4);
+}
+
+/** Write V_{d}[k]. */
+function vSet(d: i32, k: i32, v: i32): void {
+  store32(V_BASE + (vOff(d) + k + d + 2) * 4, v);
+}
+
+/**
+ * Exact greedy Myers on ID slices A[a0..a1) and B[b0..b1), writing the runs
+ * (kind,count) to RUN_KIND/RUN_COUNT at `runAt`, returning the run count.
+ * A faithful port of solve.js editRuns: d=0 special-cased, the same guards
+ * (canRemove/canAdd from the previous V values and the bounds), the same
+ * deletion-preferred tie-break, the same backtrack. Returns -1 when the gap
+ * is too big for the V buffer.
+ */
+function editRuns(a0: i32, a1: i32, b0: i32, b1: i32, runAt: i32): i32 {
+  const n = a1 - a0;
+  const m = b1 - b0;
+  if (n == 0 && m == 0) return 0;
+  // d = 0: the snake from (0, 0) on diagonal 0.
+  if (vOff(0) + 5 > V_CELLS) return -1;
+  for (let i = 0; i < 5; i++) store32(V_BASE + i * 4, -1);
+  let x = 0;
+  let y = 0;
+  while (x < n && y < m && load32(A_IDS + (a0 + x) * 4) == load32(B_IDS + (b0 + y) * 4)) { x++; y++; }
+  vSet(0, 0, x);
+  if (x == n && y == m) {
+    if (n == 0) return 0;
+    store32(RUN_KIND + runAt * 4, KEEP);
+    store32(RUN_COUNT + runAt * 4, n);
+    return 1;
+  }
+  let D = -1;
+  for (let d = 1; d <= n + m; d++) {
+    if (vOff(d) + 2 * d + 5 > V_CELLS) return -1;
+    const base = V_BASE + vOff(d) * 4;
+    for (let i = 0; i < 2 * d + 5; i++) store32(base + i * 4, -1);
+    for (let k = -d; k <= d; k += 2) {
+      const delX = vAt(d - 1, k - 1);
+      const insX = vAt(d - 1, k + 1);
+      const canRemove = delX >= 0 && delX < n;
+      const canAdd = insX >= 0 && insX - (k + 1) < m;
+      const del = canRemove ? delX : -2;
+      const ins = canAdd ? insX - 1 : -2;
+      if (del == -2 && ins == -2) continue;
+      let xx = del >= ins ? del + 1 : ins + 1;
+      let yy = xx - k;
+      while (xx < n && yy < m && load32(A_IDS + (a0 + xx) * 4) == load32(B_IDS + (b0 + yy) * 4)) { xx++; yy++; }
+      vSet(d, k, xx);
+      if (xx == n && yy == m) { D = d; break; }
+    }
+    if (D >= 0) break;
+  }
+  if (D < 0) return -1;
+  // Backtrack from (n, m) at d = D.
+  let rc = 0; // rev run count
+  let xx = n;
+  let kk = n - m;
+  for (let d = D; d >= 1; d--) {
+    const delX = vAt(d - 1, kk - 1);
+    const insX = vAt(d - 1, kk + 1);
+    const canRemove = delX >= 0 && delX < n;
+    const canAdd = insX >= 0 && insX - (kk + 1) < m;
+    const del = canRemove ? delX : -2;
+    const ins = canAdd ? insX - 1 : -2;
+    let xPre: i32;
+    let prevK: i32;
+    let prevX: i32;
+    let isDel: bool;
+    if (del >= ins) {
+      xPre = del + 1;
+      isDel = true;
+      prevK = kk - 1;
+      prevX = xPre - 1;
+    } else {
+      xPre = ins + 1;
+      isDel = false;
+      prevK = kk + 1;
+      prevX = xPre;
+    }
+    const snake = xx - xPre;
+    if (snake > 0) {
+      store32(REV_KIND + rc * 4, KEEP);
+      store32(REV_COUNT + rc * 4, snake);
+      rc++;
+    }
+    store32(REV_KIND + rc * 4, isDel ? DELETE : INSERT);
+    store32(REV_COUNT + rc * 4, 1);
+    rc++;
+    xx = prevX;
+    kk = prevK;
+  }
+  if (xx > 0) {
+    store32(REV_KIND + rc * 4, KEEP);
+    store32(REV_COUNT + rc * 4, xx);
+    rc++;
+  }
+  // Reverse, merging adjacent runs of one kind.
+  let out = 0;
+  for (let i = rc - 1; i >= 0; i--) {
+    const kind = load32(REV_KIND + i * 4);
+    const count = load32(REV_COUNT + i * 4);
+    if (out > 0 && load32(RUN_KIND + (runAt + out - 1) * 4) == kind) {
+      store32(RUN_COUNT + (runAt + out - 1) * 4, load32(RUN_COUNT + (runAt + out - 1) * 4) + count);
+    } else {
+      store32(RUN_KIND + (runAt + out) * 4, kind);
+      store32(RUN_COUNT + (runAt + out) * 4, count);
+      out++;
+    }
+  }
+  return out;
+}
+
+/** Write `len` bytes from `src` to `dst`, return dst+len. */
+function copyBytes(dst: i32, src: i32, len: i32): i32 {
+  for (let i = 0; i < len; i++) store<u8>(dst + i, load8(src + i));
+  return dst + len;
+}
+
+/** Write a non-negative integer in decimal to dst; handles negatives too. */
+function writeInt(dst: i32, v: i32): i32 {
+  let out = dst;
+  let n = v;
+  if (n < 0) { store<u8>(out, 45); out++; n = -n; }
+  if (n == 0) { store<u8>(out, 48); return out + 1; }
+  let tmp: i32 = out + 12;
+  let digits = 0;
+  while (n > 0) { tmp--; store<u8>(tmp, 48 + (n % 10)); n = (n / 10) | 0; digits++; }
+  return copyBytes(out, tmp, digits);
+}
+
+/** Store one byte, return the next pointer. */
+function w8(out: i32, b: i32): i32 { store<u8>(out, b); return out + 1; }
+
+/**
+ * Write one patch line: op char, then the line's escaped bytes.
+ * When the line has no trailing newline, also write the % line.
+ * linesPtr: (start,end,hasNL) triples; idx: the line index.
+ * Returns the new output pointer.
+ */
+function writeLine(out: i32, op: i32, linesPtr: i32, idx: i32): i32 {
+  const s = load32(linesPtr + idx * 12);
+  const e = load32(linesPtr + idx * 12 + 4);
+  const hasNL = load32(linesPtr + idx * 12 + 8);
+  store<u8>(out, op);
+  out = copyBytes(out + 1, s, e - s);
+  if (hasNL == 1) {
+    // The line's bytes already end with \n (its own newline): done.
+    return out;
+  }
+  // No trailing newline: separator \n, then the % line: % \n.
+  store<u8>(out, 92); store<u8>(out + 1, 110); // \n
+  store<u8>(out + 2, 37); // '%'
+  store<u8>(out + 3, 92); store<u8>(out + 4, 110); // \n
+  return out + 5;
+}
+
+/**
+ * The patch for one case, as JSON-escaped bytes, written to OUT_BASE.
+ * oldPtr/newPtr: (start, end, hasNL) int32 triples, oldCount/newCount lines.
+ * Returns the byte length, or -1 when a gap is too big (JS fallback).
+ */
+export function diffCase(oldPtr: i32, oldCount: i32, newPtr: i32, newCount: i32): i32 {
+  clearHT();
+  const n = oldCount;
+  const m = newCount;
+  // Common prefix, then common suffix, on escaped bytes.
+  let prefix = 0;
+  while (prefix < n && prefix < m) {
+    const os = load32(oldPtr + prefix * 12);
+    const oe = load32(oldPtr + prefix * 12 + 4);
+    const ns = load32(newPtr + prefix * 12);
+    const ne = load32(newPtr + prefix * 12 + 4);
+    if (!bytesEqual(os, oe, ns, ne)) break;
+    prefix++;
+  }
+  let suffix = 0;
+  while (suffix < n - prefix && suffix < m - prefix) {
+    const os = load32(oldPtr + (n - 1 - suffix) * 12);
+    const oe = load32(oldPtr + (n - 1 - suffix) * 12 + 4);
+    const ns = load32(newPtr + (m - 1 - suffix) * 12);
+    const ne = load32(newPtr + (m - 1 - suffix) * 12 + 4);
+    if (!bytesEqual(os, oe, ns, ne)) break;
+    suffix++;
+  }
+  // Intern the middle lines.
+  const n2 = n - prefix - suffix;
+  const m2 = m - prefix - suffix;
+  for (let i = 0; i < n2; i++) {
+    const s = load32(oldPtr + (prefix + i) * 12);
+    const e = load32(oldPtr + (prefix + i) * 12 + 4);
+    store32(A_IDS + i * 4, intern(s, e));
+  }
+  for (let j = 0; j < m2; j++) {
+    const s = load32(newPtr + (prefix + j) * 12);
+    const e = load32(newPtr + (prefix + j) * 12 + 4);
+    store32(B_IDS + j * 4, intern(s, e));
+  }
+  // Anchor runs (same as solve.js anchorRuns, ANCHOR_MIN_RUN = 4).
+  for (let i = 0; i < nIds; i++) { store32(COUNT_A + i * 4, 0); store32(COUNT_B + i * 4, 0); }
+  for (let i = 0; i < n2; i++) {
+    const id = load32(A_IDS + i * 4);
+    store32(COUNT_A + id * 4, load32(COUNT_A + id * 4) + 1);
+  }
+  for (let j = 0; j < m2; j++) {
+    const id = load32(B_IDS + j * 4);
+    store32(COUNT_B + id * 4, load32(COUNT_B + id * 4) + 1);
+  }
+  for (let j = 0; j < nIds; j++) store32(POS_B + j * 4, -1);
+  for (let j = 0; j < m2; j++) {
+    const id = load32(B_IDS + j * 4);
+    if (load32(COUNT_B + id * 4) == 1) store32(POS_B + id * 4, j);
+  }
+  let P = 0;
+  for (let i = 0; i < n2; i++) {
+    const id = load32(A_IDS + i * 4);
+    if (load32(COUNT_A + id * 4) == 1) {
+      const j = load32(POS_B + id * 4);
+      if (j >= 0) { store32(LIS_PI + P * 4, i); store32(LIS_PJ + P * 4, j); P++; }
+    }
+  }
+  // LIS on pj (pi already increasing).
+  let tailLen = 0;
+  for (let i = 0; i < P; i++) {
+    const j = load32(LIS_PJ + i * 4);
+    let lo = 0, hi = tailLen;
+    while (lo < hi) {
+      const mid = (lo + hi) >> 1;
+      if (load32(LIS_TAILS + mid * 4) < j) lo = mid + 1; else hi = mid;
+    }
+    store32(LIS_TAILS + lo * 4, j);
+    store32(LIS_TAILIDX + lo * 4, i);
+    store32(LIS_PREV + i * 4, lo > 0 ? load32(LIS_TAILIDX + (lo - 1) * 4) : -1);
+    if (lo == tailLen) tailLen++;
+  }
+  // Reconstruct the LIS into anchor runs (i, j, len), keeping len >= ANCHOR_MIN_RUN.
+  let nAnch = 0;
+  if (P > 0) {
+    let cur = load32(LIS_TAILIDX + (tailLen - 1) * 4);
+    let sp = 0;
+    while (cur != -1) {
+      store32(ANCH_I + sp * 4, load32(LIS_PI + cur * 4));
+      store32(ANCH_J + sp * 4, load32(LIS_PJ + cur * 4));
+      sp++;
+      cur = load32(LIS_PREV + cur * 4);
+    }
+    let ri = -1, rj = -1, rlen = 0;
+    for (let s = sp - 1; s >= 0; s--) {
+      const i = load32(ANCH_I + s * 4);
+      const j = load32(ANCH_J + s * 4);
+      if (ri != -1 && ri + rlen == i && rj + rlen == j) { rlen++; }
+      else {
+        if (ri != -1 && rlen >= ANCHOR_MIN_RUN) {
+          store32(ANCH_I + nAnch * 4, ri);
+          store32(ANCH_J + nAnch * 4, rj);
+          store32(ANCH_LEN + nAnch * 4, rlen);
+          nAnch++;
+        }
+        ri = i; rj = j; rlen = 1;
+      }
+    }
+    if (ri != -1 && rlen >= ANCHOR_MIN_RUN) {
+      store32(ANCH_I + nAnch * 4, ri);
+      store32(ANCH_J + nAnch * 4, rj);
+      store32(ANCH_LEN + nAnch * 4, rlen);
+      nAnch++;
+    }
+  }
+  // Assemble runs: exact greedy per gap, KEEP per anchor.
+  let rc = 0;
+  let ai = 0, aj = 0;
+  for (let a = 0; a < nAnch; a++) {
+    const anI = load32(ANCH_I + a * 4);
+    const anJ = load32(ANCH_J + a * 4);
+    const anL = load32(ANCH_LEN + a * 4);
+    const got = editRuns(ai, anI, aj, anJ, rc);
+    if (got < 0) return -1;
+    rc += got;
+    if (rc > 0 && load32(RUN_KIND + (rc - 1) * 4) == KEEP) {
+      store32(RUN_COUNT + (rc - 1) * 4, load32(RUN_COUNT + (rc - 1) * 4) + anL);
+    } else {
+      store32(RUN_KIND + rc * 4, KEEP);
+      store32(RUN_COUNT + rc * 4, anL);
+      rc++;
+    }
+    ai = anI + anL;
+    aj = anJ + anL;
+  }
+  {
+    const got = editRuns(ai, n2, aj, m2, rc);
+    if (got < 0) return -1;
+    rc += got;
+  }
+  // The full run list: [KEEP prefix] + runs + [KEEP suffix].
+  // Build it into a second area (RUN2) so the patch builder can walk it.
+  const RUN2_KIND: i32 = REV_KIND;
+  const RUN2_COUNT: i32 = REV_COUNT;
+  let rc2 = 0;
+  if (prefix > 0) {
+    store32(RUN2_KIND + rc2 * 4, KEEP);
+    store32(RUN2_COUNT + rc2 * 4, prefix);
+    rc2++;
+  }
+  for (let i = 0; i < rc; i++) {
+    const kind = load32(RUN_KIND + i * 4);
+    const count = load32(RUN_COUNT + i * 4);
+    if (rc2 > 0 && load32(RUN2_KIND + (rc2 - 1) * 4) == kind) {
+      store32(RUN2_COUNT + (rc2 - 1) * 4, load32(RUN2_COUNT + (rc2 - 1) * 4) + count);
+    } else {
+      store32(RUN2_KIND + rc2 * 4, kind);
+      store32(RUN2_COUNT + rc2 * 4, count);
+      rc2++;
+    }
+  }
+  if (suffix > 0) {
+    if (rc2 > 0 && load32(RUN2_KIND + (rc2 - 1) * 4) == KEEP) {
+      store32(RUN2_COUNT + (rc2 - 1) * 4, load32(RUN2_COUNT + (rc2 - 1) * 4) + suffix);
+    } else {
+      store32(RUN2_KIND + rc2 * 4, KEEP);
+      store32(RUN2_COUNT + rc2 * 4, suffix);
+      rc2++;
+    }
+  }
+  // The change runs (same as solve.js).
+  let o = 0, p = 0;
+  let deleted = 0, inserted = 0;
+  let nCh = 0;
+  for (let i = 0; i < rc2; i++) {
+    const kind = load32(RUN2_KIND + i * 4);
+    const count = load32(RUN2_COUNT + i * 4);
+    if (kind == KEEP) { o += count; p += count; continue; }
+    if (nCh == 0 || load32(CH_O + (nCh - 1) * 4) + load32(CH_D + (nCh - 1) * 4) != o ||
+        load32(CH_P + (nCh - 1) * 4) + load32(CH_I + (nCh - 1) * 4) != p) {
+      store32(CH_O + nCh * 4, o);
+      store32(CH_P + nCh * 4, p);
+      store32(CH_D + nCh * 4, 0);
+      store32(CH_I + nCh * 4, 0);
+      nCh++;
+    }
+    const cc = nCh - 1;
+    if (kind == DELETE) {
+      store32(CH_D + cc * 4, load32(CH_D + cc * 4) + count);
+      o += count;
+      deleted += count;
+    } else {
+      store32(CH_I + cc * 4, load32(CH_I + cc * 4) + count);
+      p += count;
+      inserted += count;
+    }
+  }
+  // The hunks: change runs at most 2*CONTEXT kept lines apart share one.
+  // Group changes into hunks; store hunk = (firstChange, lastChange) indices.
+  const H_FIRST: i32 = LIS_PI;
+  const H_LAST: i32 = LIS_PJ;
+  let nH = 0;
+  for (let ci = 0; ci < nCh; ci++) {
+    if (nH > 0) {
+      const prev = load32(H_LAST + (nH - 1) * 4);
+      const gap = load32(CH_O + ci * 4) - (load32(CH_O + prev * 4) + load32(CH_D + prev * 4));
+      if (gap <= 2 * CONTEXT) {
+        store32(H_LAST + (nH - 1) * 4, ci);
+        continue;
+      }
+    }
+    store32(H_FIRST + nH * 4, ci);
+    store32(H_LAST + nH * 4, ci);
+    nH++;
+  }
+  // Write the patch (JSON-escaped) to OUT_BASE.
+  let out = OUT_BASE;
+  // Header: makefun-diff/1 old=N new=M hunks=H deleted=D inserted=I\n
+  // "makefun-diff/1 old="
+  out = w8(out, 109); out = w8(out, 97); out = w8(out, 107); out = w8(out, 101);
+  out = w8(out, 102); out = w8(out, 117); out = w8(out, 110); out = w8(out, 45);
+  out = w8(out, 100); out = w8(out, 105); out = w8(out, 102); out = w8(out, 102);
+  out = w8(out, 47); out = w8(out, 49); out = w8(out, 32); out = w8(out, 111);
+  out = w8(out, 108); out = w8(out, 100); out = w8(out, 61);
+  out = writeInt(out, n);
+  // " new="
+  out = w8(out, 32); out = w8(out, 110); out = w8(out, 101); out = w8(out, 119); out = w8(out, 61);
+  out = writeInt(out, m);
+  // " hunks="
+  out = w8(out, 32); out = w8(out, 104); out = w8(out, 117); out = w8(out, 110);
+  out = w8(out, 107); out = w8(out, 115); out = w8(out, 61);
+  out = writeInt(out, nH);
+  // " deleted="
+  out = w8(out, 32); out = w8(out, 100); out = w8(out, 101); out = w8(out, 108);
+  out = w8(out, 101); out = w8(out, 116); out = w8(out, 101); out = w8(out, 100); out = w8(out, 61);
+  out = writeInt(out, deleted);
+  // " inserted="
+  out = w8(out, 32); out = w8(out, 105); out = w8(out, 110); out = w8(out, 115);
+  out = w8(out, 101); out = w8(out, 114); out = w8(out, 116); out = w8(out, 101);
+  out = w8(out, 100); out = w8(out, 61);
+  out = writeInt(out, inserted);
+  store<u8>(out, 92); store<u8>(out + 1, 110); // \n
+  out += 2;
+  // Hunks.
+  for (let h = 0; h < nH; h++) {
+    const first = load32(H_FIRST + h * 4);
+    const last = load32(H_LAST + h * 4);
+    const fo = load32(CH_O + first * 4);
+    const fp = load32(CH_P + first * 4);
+    const lo = load32(CH_O + last * 4);
+    const lp = load32(CH_P + last * 4);
+    const ld = load32(CH_D + last * 4);
+    const li = load32(CH_I + last * 4);
+    let oldStart = fo - CONTEXT;
+    if (oldStart < 0) oldStart = 0;
+    const newStart = fp - (fo - oldStart);
+    let after = CONTEXT;
+    const remOld = n - (lo + ld);
+    if (after > remOld) after = remOld;
+    const oldEnd = lo + ld + after;
+    const newEnd = lp + li + after;
+    // Hunk header: @ oldStart+1 oldEnd-oldStart newStart+1 newEnd-newStart\n
+    store<u8>(out, 64); store<u8>(out + 1, 32); // '@ '
+    out += 2;
+    out = writeInt(out, oldStart + 1);
+    store<u8>(out, 32); out++;
+    out = writeInt(out, oldEnd - oldStart);
+    store<u8>(out, 32); out++;
+    out = writeInt(out, newStart + 1);
+    store<u8>(out, 32); out++;
+    out = writeInt(out, newEnd - newStart);
+    store<u8>(out, 92); store<u8>(out + 1, 110); // \n
+    out += 2;
+    // Lines: kept lines before each change, then deletions, then insertions,
+    // then kept lines to oldEnd.
+    let at = oldStart;
+    for (let ci = first; ci <= last; ci++) {
+      const co = load32(CH_O + ci * 4);
+      const cp = load32(CH_P + ci * 4);
+      const cd = load32(CH_D + ci * 4);
+      const ci2 = load32(CH_I + ci * 4);
+      while (at < co) { out = writeLine(out, 61, oldPtr, at); at++; }
+      for (let i = 0; i < cd; i++) out = writeLine(out, 45, oldPtr, co + i);
+      for (let i = 0; i < ci2; i++) out = writeLine(out, 43, newPtr, cp + i);
+      at = co + cd;
+    }
+    while (at < oldEnd) { out = writeLine(out, 61, oldPtr, at); at++; }
+  }
+  return out - OUT_BASE;
+}
