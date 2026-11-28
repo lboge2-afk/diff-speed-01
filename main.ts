@@ -154,6 +154,8 @@ async function main(): Promise<void> {
     }
     if (patch === null) patch = await jsPatch(os, oe, ns, ne);
     patches.push(patch);
+    // Stop after the last case: the next '"old":"' search fails and breaks.
+    // (The loop breaks on the findString throw above.)
   }
   if (patches.length === 0) throw new Error('diff-speed: no cases found in cases.json');
 
