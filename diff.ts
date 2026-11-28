@@ -24,7 +24,7 @@
 export const INPUT_BASE: i32 = 0;
 export const OUT_BASE: i32 = 33_554_432; // 32 MiB
 
-const ANCHOR_MIN_RUN: i32 = 4;
+const ANCHOR_MIN_RUN: i32 = 6;
 
 // Hash table for line interning: open addressing, linear probing.
 // A slot holds (hash, start, end, id); id -1 means empty.
@@ -347,7 +347,8 @@ export function diffCase(oldPtr: i32, oldCount: i32, newPtr: i32, newCount: i32)
     store32(B_IDS + j * 4, intern(s, e));
   }
   // Anchor runs (same as solve.js anchorRuns, ANCHOR_MIN_RUN = 4).
-  for (let i = 0; i < nIds; i++) { store32(COUNT_A + i * 4, 0); store32(COUNT_B + i * 4, 0); }
+  memory.fill(COUNT_A, 0, nIds * 4);
+  memory.fill(COUNT_B, 0, nIds * 4);
   for (let i = 0; i < n2; i++) {
     const id = load32(A_IDS + i * 4);
     store32(COUNT_A + id * 4, load32(COUNT_A + id * 4) + 1);
@@ -356,7 +357,7 @@ export function diffCase(oldPtr: i32, oldCount: i32, newPtr: i32, newCount: i32)
     const id = load32(B_IDS + j * 4);
     store32(COUNT_B + id * 4, load32(COUNT_B + id * 4) + 1);
   }
-  for (let j = 0; j < nIds; j++) store32(POS_B + j * 4, -1);
+  memory.fill(POS_B, 0xFF, nIds * 4);
   for (let j = 0; j < m2; j++) {
     const id = load32(B_IDS + j * 4);
     if (load32(COUNT_B + id * 4) == 1) store32(POS_B + id * 4, j);
